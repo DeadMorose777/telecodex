@@ -37,7 +37,8 @@ use crate::{
         list_threads_for_cwd, read_thread_history,
     },
     commands::{
-        BridgeCommand, CommandHelp, ParsedInput, command_help, default_bot_commands, parse_command,
+        BridgeCommand, CommandHelp, FastMode, ParsedInput, command_help, default_bot_commands,
+        parse_command,
     },
     config::Config,
     limits::{
@@ -48,11 +49,11 @@ use crate::{
         AttachmentKind, LocalAttachment, SessionKey, TelegramMessageRef, TurnRequest, UserRole,
     },
     render::{render_markdown_to_html, split_text},
-    store::{SessionDefaults, Store},
+    store::{INSTANCE_LOCK_LOST_ERROR, SessionDefaults, Store},
     telegram::{
         ChatAction, EditMessageText, InlineKeyboardButton, InlineKeyboardMarkup, Message,
-        SendMessage, TelegramClient, TelegramError, is_foreign_bot_command, normalize_command,
-        preferred_image_file_id,
+        SendMessage, SendMessageDraft, TelegramClient, TelegramError, is_foreign_bot_command,
+        normalize_command, preferred_image_file_id,
     },
     transcribe::{detect_handy_parakeet_model_dir, transcribe_audio_file},
 };
@@ -75,9 +76,11 @@ struct AppShared {
     handy_model_dir: Option<PathBuf>,
     session_defaults: SessionDefaults,
     limits_cache: Mutex<Option<CachedLimitsSnapshot>>,
+    history_page_cache: Mutex<HistoryPageCache>,
     pending_approvals: Mutex<HashMap<String, PendingApproval>>,
     pending_codex_login: Mutex<Option<PendingCodexLogin>>,
     codex_login_backoff_until: Mutex<Option<Instant>>,
+    shutdown: CancellationToken,
 }
 
 #[derive(Clone)]
@@ -98,6 +101,83 @@ struct CachedLimitsSnapshot {
     snapshot: LimitsSnapshot,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HistoryPageData {
+    thread_title: String,
+    pages: Vec<CodexHistoryEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct HistoryPageCacheKey {
+    codex_thread_id: String,
+    message_id: i64,
+}
+
+#[derive(Debug, Clone)]
+struct HistoryPageCacheEntry {
+    data: HistoryPageData,
+    cached_at: Instant,
+    last_accessed_at: Instant,
+}
+
+#[derive(Default)]
+struct HistoryPageCache {
+    entries: HashMap<HistoryPageCacheKey, HistoryPageCacheEntry>,
+}
+
+impl HistoryPageCache {
+    fn get(
+        &mut self,
+        key: &HistoryPageCacheKey,
+        now: Instant,
+        ttl: Duration,
+    ) -> Option<HistoryPageData> {
+        self.evict_stale(now, ttl);
+        let entry = self.entries.get_mut(key)?;
+        entry.last_accessed_at = now;
+        Some(entry.data.clone())
+    }
+
+    fn insert(
+        &mut self,
+        key: HistoryPageCacheKey,
+        data: HistoryPageData,
+        now: Instant,
+        ttl: Duration,
+        max_entries: usize,
+    ) {
+        self.evict_stale(now, ttl);
+        self.entries.insert(
+            key,
+            HistoryPageCacheEntry {
+                data,
+                cached_at: now,
+                last_accessed_at: now,
+            },
+        );
+        self.enforce_size_limit(max_entries);
+    }
+
+    fn evict_stale(&mut self, now: Instant, ttl: Duration) {
+        self.entries
+            .retain(|_, entry| now.saturating_duration_since(entry.cached_at) <= ttl);
+    }
+
+    fn enforce_size_limit(&mut self, max_entries: usize) {
+        while self.entries.len() > max_entries {
+            let Some(oldest_key) = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_accessed_at)
+                .map(|(key, _)| key.clone())
+            else {
+                break;
+            };
+            self.entries.remove(&oldest_key);
+        }
+    }
+}
+
 struct PendingApproval {
     requester_user_id: i64,
     responder: oneshot::Sender<CodexApprovalDecision>,
@@ -110,6 +190,8 @@ struct TurnWorkspace {
 
 impl App {
     const BACKGROUND_MAINTENANCE_INTERVAL_SECONDS: u64 = 60;
+    const HISTORY_PAGE_CACHE_MAX_ENTRIES: usize = 64;
+    const HISTORY_PAGE_CACHE_TTL_SECONDS: u64 = 300;
 
     pub async fn bootstrap(config: Config) -> Result<Self> {
         let token = config.telegram.resolve_token()?;
@@ -136,9 +218,11 @@ impl App {
                 handy_model_dir,
                 session_defaults,
                 limits_cache: Mutex::new(None),
+                history_page_cache: Mutex::new(HistoryPageCache::default()),
                 pending_approvals: Mutex::new(HashMap::new()),
                 pending_codex_login: Mutex::new(None),
                 codex_login_backoff_until: Mutex::new(None),
+                shutdown: CancellationToken::new(),
             }),
             workers: Arc::new(Mutex::new(HashMap::new())),
         })
@@ -154,6 +238,11 @@ impl App {
         self.notify_primary_user(&format!("🟢 Telecodex {} started", app_version_label()))
             .await;
 
+        let heartbeat_app = self.clone();
+        tokio::spawn(async move {
+            heartbeat_app.run_instance_heartbeat_loop().await;
+        });
+
         let maintenance_app = self.clone();
         tokio::spawn(async move {
             if let Err(error) = maintenance_app.run_background_maintenance_loop().await {
@@ -163,10 +252,12 @@ impl App {
 
         let mut offset = self.shared.store.last_update_id()?.map(|value| value + 1);
         tracing::info!("telecodex started {}", app_version_label());
+        let shutdown = shutdown_signal(self.shared.shutdown.clone());
+        tokio::pin!(shutdown);
 
         loop {
             tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
+                _ = &mut shutdown => {
                     tracing::info!("shutdown signal received");
                     self.notify_primary_user(&format!("🔴 Telecodex {} stopped", app_version_label()))
                         .await;
@@ -203,6 +294,22 @@ impl App {
                             }
                         }
                     }
+                }
+            }
+        }
+    }
+
+    async fn run_instance_heartbeat_loop(&self) {
+        loop {
+            sleep(Duration::from_secs(
+                (Self::BACKGROUND_MAINTENANCE_INTERVAL_SECONDS / 2).max(1),
+            ))
+            .await;
+            if let Err(error) = self.shared.store.heartbeat_instance() {
+                tracing::error!("database instance heartbeat failed: {error:#}");
+                if error.to_string() == INSTANCE_LOCK_LOST_ERROR {
+                    self.shared.shutdown.cancel();
+                    return;
                 }
             }
         }
@@ -653,9 +760,14 @@ impl App {
                                 self.shared.store.list_chat_sessions(message.chat.id)?,
                             )
                             .await?;
-                        let sessions = self
-                            .dedupe_forum_environment_sessions(message.chat.id, sessions)
-                            .await?;
+                        let sessions = sessions
+                            .into_iter()
+                            .map(|session| self.resolve_session_codex_binding(session))
+                            .collect::<Result<Vec<_>>>()?;
+                        let sessions = retain_active_codex_sessions(
+                            self.dedupe_forum_environment_sessions(message.chat.id, sessions)
+                                .await?,
+                        )?;
                         if environments.is_empty() {
                             self.send_status(
                                 message.chat.id,
@@ -691,7 +803,14 @@ impl App {
                 BridgeCommand::Sessions => {
                     let session = self.ensure_session(session_key, user.tg_user_id)?;
                     if session.key.thread_id == 0 {
-                        let sessions = self.shared.store.list_chat_sessions(message.chat.id)?;
+                        let sessions = self
+                            .shared
+                            .store
+                            .list_chat_sessions(message.chat.id)?
+                            .into_iter()
+                            .map(|session| self.resolve_session_codex_binding(session))
+                            .collect::<Result<Vec<_>>>()?;
+                        let sessions = retain_active_codex_sessions(sessions)?;
                         if sessions.is_empty() {
                             self.send_status(
                                 message.chat.id,
@@ -714,7 +833,7 @@ impl App {
                     } else {
                         let session = self.resolve_session_codex_binding(session)?;
                         let sessions =
-                            list_threads_for_cwd(&default_codex_home(), &session.cwd, 20)?;
+                            list_threads_for_cwd(&default_codex_home(), &session.cwd, 50)?;
                         let body = format_codex_sessions_overview(&sessions);
                         send_markdown_message(
                             &self.shared.telegram,
@@ -797,6 +916,26 @@ impl App {
                         )
                         .await?;
                     }
+                }
+                BridgeCommand::RetryTurn { turn_id } => {
+                    let Some(mut request) = self.shared.store.retry_request_for_turn(
+                        turn_id,
+                        session_key,
+                        user.tg_user_id,
+                    )?
+                    else {
+                        self.send_status(
+                            message.chat.id,
+                            message.message_thread_id,
+                            &format!("Turn `{turn_id}` is not retryable in this session."),
+                        )
+                        .await?;
+                        return Ok(());
+                    };
+                    if request.review_mode.is_none() {
+                        request.override_search_mode = auto_search_mode_for_prompt(&request.prompt);
+                    }
+                    self.enqueue_turn(request, &message.chat.kind).await?;
                 }
                 BridgeCommand::Allow { user_id } => {
                     ensure_admin(user)?;
@@ -968,6 +1107,54 @@ impl App {
                         .await?;
                     }
                 }
+                BridgeCommand::Fast { mode } => {
+                    let session = self.ensure_session(session_key, user.tg_user_id)?;
+                    match mode {
+                        FastMode::Status => {
+                            let label = if session.service_tier.as_deref() == Some("fast") {
+                                "on"
+                            } else {
+                                "off"
+                            };
+                            self.send_command_help(
+                                message.chat.id,
+                                message.message_thread_id,
+                                &CommandHelp {
+                                    text: format!(
+                                        "Fast mode is `{label}` for this session.\n\nFast mode asks Codex to use faster inference with increased plan usage."
+                                    ),
+                                    quick_commands: vec![vec![
+                                        "/fast on".to_string(),
+                                        "/fast off".to_string(),
+                                    ]],
+                                },
+                            )
+                            .await?;
+                        }
+                        FastMode::On => {
+                            self.shared
+                                .store
+                                .set_session_service_tier(session_key, Some("fast"))?;
+                            self.send_status(
+                                message.chat.id,
+                                message.message_thread_id,
+                                "⚡ Fast mode enabled for this session. Disable with `/fast off`.",
+                            )
+                            .await?;
+                        }
+                        FastMode::Off => {
+                            self.shared
+                                .store
+                                .set_session_service_tier(session_key, None)?;
+                            self.send_status(
+                                message.chat.id,
+                                message.message_thread_id,
+                                "Fast mode disabled for this session.",
+                            )
+                            .await?;
+                        }
+                    }
+                }
                 BridgeCommand::Prompt { prompt } => {
                     let session = self.ensure_session(session_key, user.tg_user_id)?;
                     if let Some(prompt) = prompt {
@@ -1099,6 +1286,9 @@ impl App {
                         .await?;
                     }
                 }
+                BridgeCommand::LaneCheck => {
+                    self.handle_lane_check_command(message).await?;
+                }
                 BridgeCommand::Copy => {
                     if let Some(text) = self.shared.store.last_assistant_text(session_key)? {
                         self.send_status(message.chat.id, message.message_thread_id, &text)
@@ -1144,8 +1334,14 @@ impl App {
                         app_version_label()
                     ))
                     .await;
+                    let shared = self.shared.clone();
                     tokio::spawn(async move {
                         sleep(Duration::from_millis(750)).await;
+                        if let Err(error) = shared.store.release_instance_lock() {
+                            tracing::warn!(
+                                "failed to release database instance lock before restart: {error:#}"
+                            );
+                        }
                         std::process::exit(0);
                     });
                 }
@@ -1160,6 +1356,49 @@ impl App {
             },
         }
         Ok(())
+    }
+
+    async fn handle_lane_check_command(&self, message: &Message) -> Result<()> {
+        let chat_id = message.chat.id.to_string();
+        let thread_id = message.message_thread_id.unwrap_or(0).to_string();
+        let output =
+            tokio::process::Command::new("/home/hermes/mobius-workspace/bin/lanecheck-visible")
+                .args([
+                    "--agent",
+                    "o",
+                    "--chat-id",
+                    &chat_id,
+                    "--thread-id",
+                    &thread_id,
+                    "current",
+                ])
+                .output()
+                .await
+                .context("failed to run lanecheck-visible")?;
+
+        let stdout = String::from_utf8_lossy(&output.stdout)
+            .trim_end()
+            .to_string();
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if !output.status.success() {
+            tracing::warn!(
+                status = ?output.status.code(),
+                stderr = %stderr,
+                "lanecheck-visible exited nonzero"
+            );
+        }
+
+        let response = if stdout.is_empty() {
+            if stderr.is_empty() {
+                "Lane check: error\nStatus: backend checker produced no output".to_string()
+            } else {
+                format!("Lane check: error\nStatus: backend checker failed\nError: {stderr}")
+            }
+        } else {
+            stdout
+        };
+        self.send_plain_status(message.chat.id, message.message_thread_id, &response)
+            .await
     }
 
     async fn handle_new_session(
@@ -1433,9 +1672,21 @@ impl App {
         codex_thread_id: &str,
         requested_index: usize,
     ) -> Result<()> {
-        let history = read_thread_history(&default_codex_home(), codex_thread_id, usize::MAX)?;
-        let pages = assistant_history_pages(&history);
-        if pages.is_empty() {
+        let history_page = if message_id > 0 {
+            match self.cached_history_page(codex_thread_id, message_id).await {
+                Some(cached) => cached,
+                None => {
+                    let loaded = load_history_page(codex_thread_id)?;
+                    self.cache_history_page(codex_thread_id, message_id, loaded.clone())
+                        .await;
+                    loaded
+                }
+            }
+        } else {
+            load_history_page(codex_thread_id)?
+        };
+
+        if history_page.pages.is_empty() {
             let body = format!(
                 "No final assistant messages found for Codex session `{}`.",
                 short_codex_thread_id(codex_thread_id)
@@ -1449,17 +1700,25 @@ impl App {
             return Ok(());
         }
 
-        let index = requested_index % pages.len();
-        let title = history_thread_title(codex_thread_id);
-        let body = format_history_page(&title, codex_thread_id, index, pages.len(), &pages[index]);
-        let keyboard = history_keyboard(codex_thread_id, index, pages.len());
+        let index = requested_index % history_page.pages.len();
+        let body = format_history_page(
+            &history_page.thread_title,
+            codex_thread_id,
+            index,
+            history_page.pages.len(),
+            &history_page.pages[index],
+        );
+        let keyboard = history_keyboard(codex_thread_id, index, history_page.pages.len());
         if message_id > 0 {
             self.edit_markdown_message(chat_id, message_id, &body, keyboard)
                 .await
         } else {
-            send_markdown_message(&self.shared.telegram, chat_id, thread_id, &body, keyboard)
-                .await
-                .map(|_| ())
+            let message =
+                send_markdown_message(&self.shared.telegram, chat_id, thread_id, &body, keyboard)
+                    .await?;
+            self.cache_history_page(codex_thread_id, message.message_id, history_page)
+                .await;
+            Ok(())
         }
     }
 
@@ -1479,6 +1738,66 @@ impl App {
             self.send_status(chat_id, thread_id, &body).await
         }
     }
+
+    async fn cached_history_page(
+        &self,
+        codex_thread_id: &str,
+        message_id: i64,
+    ) -> Option<HistoryPageData> {
+        if message_id <= 0 {
+            return None;
+        }
+        self.shared.history_page_cache.lock().await.get(
+            &HistoryPageCacheKey {
+                codex_thread_id: codex_thread_id.to_string(),
+                message_id,
+            },
+            Instant::now(),
+            Duration::from_secs(Self::HISTORY_PAGE_CACHE_TTL_SECONDS),
+        )
+    }
+
+    async fn cache_history_page(
+        &self,
+        codex_thread_id: &str,
+        message_id: i64,
+        history_page: HistoryPageData,
+    ) {
+        if message_id <= 0 {
+            return;
+        }
+        self.shared.history_page_cache.lock().await.insert(
+            HistoryPageCacheKey {
+                codex_thread_id: codex_thread_id.to_string(),
+                message_id,
+            },
+            history_page,
+            Instant::now(),
+            Duration::from_secs(Self::HISTORY_PAGE_CACHE_TTL_SECONDS),
+            Self::HISTORY_PAGE_CACHE_MAX_ENTRIES,
+        );
+    }
+}
+
+async fn shutdown_signal(shutdown: CancellationToken) {
+    #[cfg(unix)]
+    {
+        let mut terminate =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                .expect("failed to install SIGTERM handler");
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = terminate.recv() => {}
+            _ = shutdown.cancelled() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = shutdown.cancelled() => {}
+        }
+    }
 }
 
 fn latest_assistant_text_from_history(history: &[CodexHistoryEntry]) -> Option<&str> {
@@ -1496,6 +1815,14 @@ fn history_thread_title(thread_id: &str) -> String {
         .map(|summary| summary.title)
         .filter(|title| !title.trim().is_empty())
         .unwrap_or_else(|| short_codex_thread_id(thread_id))
+}
+
+fn load_history_page(thread_id: &str) -> Result<HistoryPageData> {
+    let history = read_thread_history(&default_codex_home(), thread_id, usize::MAX)?;
+    Ok(HistoryPageData {
+        thread_title: history_thread_title(thread_id),
+        pages: assistant_history_pages(&history),
+    })
 }
 
 fn assistant_history_pages(history: &[CodexHistoryEntry]) -> Vec<CodexHistoryEntry> {

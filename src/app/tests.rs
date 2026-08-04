@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::SearchMode;
 use std::path::PathBuf;
+use std::sync::{Mutex as StdMutex, OnceLock};
 use tempfile::NamedTempFile;
 
 fn sample_workspace() -> PathBuf {
@@ -57,11 +58,102 @@ fn sample_turn_request(session_key: SessionKey) -> TurnRequest {
     }
 }
 
+fn codex_home_test_lock() -> &'static StdMutex<()> {
+    static LOCK: OnceLock<StdMutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| StdMutex::new(()))
+}
+
+struct CodexHomeGuard(Option<std::ffi::OsString>);
+
+impl CodexHomeGuard {
+    fn set(path: &std::path::Path) -> Self {
+        let previous = std::env::var_os("CODEX_HOME");
+        unsafe {
+            std::env::set_var("CODEX_HOME", path);
+        }
+        Self(previous)
+    }
+}
+
+impl Drop for CodexHomeGuard {
+    fn drop(&mut self) {
+        match self.0.take() {
+            Some(value) => unsafe {
+                std::env::set_var("CODEX_HOME", value);
+            },
+            None => unsafe {
+                std::env::remove_var("CODEX_HOME");
+            },
+        }
+    }
+}
+
+fn sample_config(db_path: PathBuf, default_cwd: PathBuf) -> Config {
+    Config {
+        telegram: crate::config::TelegramConfig {
+            bot_token: Some("test-token".to_string()),
+            bot_token_env: None,
+            api_base: "https://api.telegram.org".to_string(),
+            use_message_drafts: false,
+            primary_forum_chat_id: None,
+            auto_create_topics: false,
+            forum_sync_topics_per_poll: 2,
+            stale_topic_days: None,
+            stale_topic_action: crate::config::StaleTopicAction::None,
+            completion_notify_usernames: vec![],
+        },
+        codex: crate::config::CodexConfig {
+            binary: PathBuf::from("codex"),
+            default_cwd: default_cwd.clone(),
+            default_model: Some("gpt-5.4".to_string()),
+            default_reasoning_effort: Some("medium".to_string()),
+            default_sandbox: "workspace-write".to_string(),
+            default_approval: "never".to_string(),
+            default_search_mode: SearchMode::Disabled,
+            default_add_dirs: vec![],
+            seed_workspaces: vec![],
+            import_desktop_history: true,
+            import_cli_history: true,
+        },
+        db_path,
+        startup_admin_ids: vec![],
+        poll_timeout_seconds: 30,
+        edit_debounce_ms: 250,
+        max_text_chunk: 3500,
+        tmp_dir: None,
+    }
+}
+
 #[test]
 fn detects_stale_codex_thread_errors() {
     let error = anyhow::anyhow!("no rollout found for thread id 019abc | code -32600");
 
     assert!(should_reset_session_after_error(&error));
+}
+
+#[test]
+fn formats_turn_completion_notification() {
+    assert_eq!(turn_completion_notification_text(&[]), None);
+    assert_eq!(
+        turn_completion_notification_text(&["@sama".to_string()]).as_deref(),
+        Some("Готово, @sama fyi ✅")
+    );
+    assert_eq!(
+        turn_completion_notification_text(&["@sama".to_string(), "@reviewer".to_string()])
+            .as_deref(),
+        Some("Готово, @sama @reviewer fyi ✅")
+    );
+}
+
+#[test]
+fn builds_rate_limit_retry_keyboard() {
+    let keyboard = rate_limit_retry_keyboard(42);
+
+    assert_eq!(keyboard.inline_keyboard[0][0].text, "Retry");
+    assert_eq!(
+        keyboard.inline_keyboard[0][0].callback_data.as_deref(),
+        Some("cmd:/retry 42")
+    );
 }
 
 #[test]
@@ -121,6 +213,7 @@ fn hides_sessions_overview_body_when_keyboard_is_available() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -153,6 +246,7 @@ fn builds_clickable_chat_sessions_keyboard() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -339,6 +433,7 @@ fn builds_topic_links_for_dashboard_root_sessions_keyboard() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -356,6 +451,7 @@ fn builds_topic_links_for_dashboard_root_sessions_keyboard() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -399,6 +495,7 @@ fn session_environment_match_requires_same_title_and_cwd() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -436,6 +533,7 @@ fn forum_sync_preserves_manual_codex_binding() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -468,6 +566,7 @@ fn forum_sync_seeds_unbound_environment_session() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -500,6 +599,7 @@ fn forum_sync_preserves_fresh_thread_request() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -518,6 +618,164 @@ fn forum_sync_preserves_fresh_thread_request() {
         super::forum::environment_sync_thread_binding(&session, &environment),
         None
     );
+}
+
+#[test]
+fn format_session_status_marks_unbound_codex_session() {
+    let session = crate::models::SessionRecord {
+        id: 1,
+        key: SessionKey::new(-1001234567890, Some(323)),
+        session_title: Some("Water meter".to_string()),
+        codex_thread_id: None,
+        force_fresh_thread: false,
+        updated_at: "2026-03-13T10:00:00Z".to_string(),
+        cwd: sample_workspace(),
+        model: None,
+        reasoning_effort: None,
+        service_tier: None,
+        session_prompt: None,
+        sandbox_mode: "workspace-write".to_string(),
+        approval_policy: "never".to_string(),
+        search_mode: SearchMode::Disabled,
+        add_dirs: vec![],
+        busy: false,
+    };
+    let chat = crate::telegram::Chat {
+        id: -1001234567890,
+        kind: "supergroup".to_string(),
+        is_forum: Some(true),
+        username: Some("varv_alarms_bot_chat".to_string()),
+        title: Some("Codex chat".to_string()),
+    };
+
+    let status = format_session_status(&session, &chat);
+
+    assert!(status.contains("**Current Telegram session:** Water meter"));
+    assert!(status.contains("- codex session title: unbound"));
+    assert!(!status.contains("- codex session title: Water meter"));
+}
+
+#[test]
+fn format_session_status_marks_fresh_codex_session() {
+    let session = crate::models::SessionRecord {
+        id: 1,
+        key: SessionKey::new(-1001234567890, Some(323)),
+        session_title: Some("Water meter".to_string()),
+        codex_thread_id: None,
+        force_fresh_thread: true,
+        updated_at: "2026-03-13T10:00:00Z".to_string(),
+        cwd: sample_workspace(),
+        model: None,
+        reasoning_effort: None,
+        service_tier: None,
+        session_prompt: None,
+        sandbox_mode: "workspace-write".to_string(),
+        approval_policy: "never".to_string(),
+        search_mode: SearchMode::Disabled,
+        add_dirs: vec![],
+        busy: false,
+    };
+    let chat = crate::telegram::Chat {
+        id: -1001234567890,
+        kind: "supergroup".to_string(),
+        is_forum: Some(true),
+        username: Some("varv_alarms_bot_chat".to_string()),
+        title: Some("Codex chat".to_string()),
+    };
+
+    let status = format_session_status(&session, &chat);
+
+    assert!(status.contains("- codex session title: fresh"));
+}
+
+#[test]
+fn history_page_cache_evicts_oldest_entry_when_size_limit_is_hit() {
+    let ttl = Duration::from_secs(300);
+    let base = Instant::now();
+    let mut cache = HistoryPageCache::default();
+    let page = HistoryPageData {
+        thread_title: "Session".to_string(),
+        pages: vec![crate::codex_history::CodexHistoryEntry {
+            role: "assistant".to_string(),
+            text: "answer".to_string(),
+            timestamp: "2026-03-13T09:00:00Z".to_string(),
+        }],
+    };
+    let first = HistoryPageCacheKey {
+        codex_thread_id: "thread-1".to_string(),
+        message_id: 10,
+    };
+    let second = HistoryPageCacheKey {
+        codex_thread_id: "thread-2".to_string(),
+        message_id: 11,
+    };
+    let third = HistoryPageCacheKey {
+        codex_thread_id: "thread-3".to_string(),
+        message_id: 12,
+    };
+
+    cache.insert(first.clone(), page.clone(), base, ttl, 2);
+    cache.insert(
+        second.clone(),
+        page.clone(),
+        base + Duration::from_secs(1),
+        ttl,
+        2,
+    );
+    cache.insert(
+        third.clone(),
+        page.clone(),
+        base + Duration::from_secs(2),
+        ttl,
+        2,
+    );
+
+    assert!(
+        cache
+            .get(&first, base + Duration::from_secs(2), ttl)
+            .is_none()
+    );
+    assert_eq!(
+        cache.get(&second, base + Duration::from_secs(2), ttl),
+        Some(page.clone())
+    );
+    assert_eq!(
+        cache.get(&third, base + Duration::from_secs(2), ttl),
+        Some(page)
+    );
+}
+
+#[test]
+fn history_page_cache_expires_stale_entries() {
+    let ttl = Duration::from_secs(60);
+    let base = Instant::now();
+    let mut cache = HistoryPageCache::default();
+    let key = HistoryPageCacheKey {
+        codex_thread_id: "thread-1".to_string(),
+        message_id: 10,
+    };
+
+    cache.insert(
+        key.clone(),
+        HistoryPageData {
+            thread_title: "Session".to_string(),
+            pages: vec![crate::codex_history::CodexHistoryEntry {
+                role: "assistant".to_string(),
+                text: "answer".to_string(),
+                timestamp: "2026-03-13T09:00:00Z".to_string(),
+            }],
+        },
+        base,
+        ttl,
+        4,
+    );
+
+    assert!(
+        cache
+            .get(&key, base + Duration::from_secs(61), ttl)
+            .is_none()
+    );
+    assert!(cache.entries.is_empty());
 }
 
 #[test]
@@ -587,6 +845,7 @@ fn history_callback_matches_only_current_session_binding() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -617,6 +876,7 @@ fn history_callback_rejects_unbound_fresh_session() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -643,6 +903,7 @@ fn formats_stale_history_page_for_rebound_topic() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -670,6 +931,7 @@ fn builds_import_button_for_seed_environment() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -799,6 +1061,7 @@ fn builds_clickable_codex_sessions_keyboard() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -870,6 +1133,24 @@ fn merges_adjacent_history_entries_with_same_role() {
 }
 
 #[test]
+fn deduplicates_adjacent_identical_history_entries() {
+    let preview = format_codex_history_preview_plain(&[
+        CodexHistoryEntry {
+            role: "assistant".to_string(),
+            text: "same answer".to_string(),
+            timestamp: "2026-03-13T09:00:01Z".to_string(),
+        },
+        CodexHistoryEntry {
+            role: "assistant".to_string(),
+            text: "same answer".to_string(),
+            timestamp: "2026-03-13T09:00:02Z".to_string(),
+        },
+    ]);
+
+    assert_eq!(preview.matches("same answer").count(), 1);
+}
+
+#[test]
 fn formats_recent_codex_history_preview_as_html_blockquotes() {
     let preview = format_codex_history_preview_html(&[
         CodexHistoryEntry {
@@ -900,6 +1181,19 @@ fn preserves_markdown_inside_history_html_blockquotes() {
     assert!(preview.contains(
             "<blockquote>Then yes, <b>counting</b> is already in progress and there is <code>code</code>.</blockquote>"
         ));
+}
+
+#[test]
+fn normalizes_history_lines_that_already_use_quote_prefixes() {
+    let preview = format_codex_history_preview_html(&[CodexHistoryEntry {
+        role: "assistant".to_string(),
+        text: "│ **Codex**\n│ [repo](/home/s/projects/repo)".to_string(),
+        timestamp: "2026-03-13T09:00:03Z".to_string(),
+    }]);
+
+    assert!(preview.contains(
+        "<blockquote><b>Codex</b>\nrepo (&#x2F;home&#x2F;s&#x2F;projects&#x2F;repo)</blockquote>"
+    ));
 }
 
 #[test]
@@ -938,6 +1232,7 @@ fn keeps_audio_transcript_in_user_prompt_only() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -996,6 +1291,7 @@ fn keeps_non_transcribed_audio_paths_in_user_prompt() {
         cwd: sample_workspace(),
         model: None,
         reasoning_effort: None,
+        service_tier: None,
         session_prompt: None,
         sandbox_mode: "workspace-write".to_string(),
         approval_policy: "never".to_string(),
@@ -1099,16 +1395,13 @@ fn builds_history_keyboard_buttons() {
         history_keyboard("019ce672-9445-7612-bc5e-c8243a0d1915", 1, 3).expect("history keyboard");
 
     assert_eq!(keyboard.inline_keyboard.len(), 1);
+    assert_eq!(keyboard.inline_keyboard[0].len(), 2);
     assert_eq!(
         keyboard.inline_keyboard[0][0].callback_data,
         Some("his:019ce672-9445-7612-bc5e-c8243a0d1915:0".to_string())
     );
     assert_eq!(
         keyboard.inline_keyboard[0][1].callback_data,
-        Some("his:019ce672-9445-7612-bc5e-c8243a0d1915:1".to_string())
-    );
-    assert_eq!(
-        keyboard.inline_keyboard[0][2].callback_data,
         Some("his:019ce672-9445-7612-bc5e-c8243a0d1915:2".to_string())
     );
 }
@@ -1123,7 +1416,7 @@ fn history_keyboard_wraps_around() {
         Some("his:019ce672-9445-7612-bc5e-c8243a0d1915:2".to_string())
     );
     assert_eq!(
-        keyboard.inline_keyboard[0][2].callback_data,
+        keyboard.inline_keyboard[0][1].callback_data,
         Some("his:019ce672-9445-7612-bc5e-c8243a0d1915:1".to_string())
     );
 }
@@ -1282,4 +1575,140 @@ async fn upload_failure_marks_turn_failed_and_cleanup_still_runs() {
             .iter()
             .any(|message| message.contains("upload failed"))
     );
+}
+
+#[test]
+fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
+    let _lock = codex_home_test_lock().lock().unwrap();
+    let codex_home = tempfile::tempdir().unwrap();
+    let workspace = codex_home.path().join("workspace");
+    std::fs::create_dir_all(codex_home.path().join("sessions")).unwrap();
+    std::fs::create_dir_all(codex_home.path().join("archived_sessions")).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        codex_home
+            .path()
+            .join("archived_sessions")
+            .join("rollout-archive.jsonl"),
+        format!(
+            "{{\"timestamp\":\"2026-03-13T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"archived-thread\",\"timestamp\":\"2026-03-13T08:00:00Z\",\"cwd\":\"{}\",\"source\":\"exec\"}}}}\n",
+            workspace.display()
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        codex_home
+            .path()
+            .join("sessions")
+            .join("rollout-active.jsonl"),
+        format!(
+            "{{\"timestamp\":\"2026-03-13T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"active-thread\",\"timestamp\":\"2026-03-13T09:00:00Z\",\"cwd\":\"{}\",\"source\":\"exec\"}}}}\n",
+            workspace.display()
+        ),
+    )
+    .unwrap();
+
+    let _codex_home_guard = CodexHomeGuard::set(codex_home.path());
+
+    let db = NamedTempFile::new().unwrap();
+    let config = sample_config(db.path().to_path_buf(), workspace.clone());
+    let store = Store::open(db.path(), &[100], &sample_defaults()).unwrap();
+    let shared = Arc::new(AppShared {
+        config,
+        store,
+        telegram: TelegramClient::new(
+            "test-token".to_string(),
+            "https://api.telegram.org".to_string(),
+        ),
+        codex: CodexRunner::new(PathBuf::from("codex")),
+        bot_username: None,
+        service_user_id: 0,
+        handy_model_dir: None,
+        session_defaults: sample_defaults(),
+        limits_cache: Mutex::new(None),
+        history_page_cache: Mutex::new(HistoryPageCache::default()),
+        pending_approvals: Mutex::new(HashMap::new()),
+        pending_codex_login: Mutex::new(None),
+        codex_login_backoff_until: Mutex::new(None),
+        shutdown: CancellationToken::new(),
+    });
+    let session = shared
+        .store
+        .ensure_session(SessionKey::new(1, Some(52)), 100, &sample_defaults())
+        .unwrap();
+    shared
+        .store
+        .set_session_cwd(session.key, &workspace)
+        .unwrap();
+    shared
+        .store
+        .set_session_codex_thread(session.key, "archived-thread")
+        .unwrap();
+    let session = shared.store.get_session(session.key).unwrap().unwrap();
+
+    let rebound = resolve_session_codex_binding_from_history(&shared, session).unwrap();
+
+    assert_eq!(rebound.codex_thread_id.as_deref(), Some("active-thread"));
+}
+
+#[test]
+fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
+    let _lock = codex_home_test_lock().lock().unwrap();
+    let codex_home = tempfile::tempdir().unwrap();
+    let workspace = codex_home.path().join("workspace");
+    std::fs::create_dir_all(codex_home.path().join("archived_sessions")).unwrap();
+    std::fs::create_dir_all(&workspace).unwrap();
+    std::fs::write(
+        codex_home
+            .path()
+            .join("archived_sessions")
+            .join("rollout-archive.jsonl"),
+        format!(
+            "{{\"timestamp\":\"2026-03-13T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"archived-thread\",\"timestamp\":\"2026-03-13T08:00:00Z\",\"cwd\":\"{}\",\"source\":\"exec\"}}}}\n",
+            workspace.display()
+        ),
+    )
+    .unwrap();
+
+    let _codex_home_guard = CodexHomeGuard::set(codex_home.path());
+
+    let db = NamedTempFile::new().unwrap();
+    let config = sample_config(db.path().to_path_buf(), workspace.clone());
+    let store = Store::open(db.path(), &[100], &sample_defaults()).unwrap();
+    let shared = Arc::new(AppShared {
+        config,
+        store,
+        telegram: TelegramClient::new(
+            "test-token".to_string(),
+            "https://api.telegram.org".to_string(),
+        ),
+        codex: CodexRunner::new(PathBuf::from("codex")),
+        bot_username: None,
+        service_user_id: 0,
+        handy_model_dir: None,
+        session_defaults: sample_defaults(),
+        limits_cache: Mutex::new(None),
+        history_page_cache: Mutex::new(HistoryPageCache::default()),
+        pending_approvals: Mutex::new(HashMap::new()),
+        pending_codex_login: Mutex::new(None),
+        codex_login_backoff_until: Mutex::new(None),
+        shutdown: CancellationToken::new(),
+    });
+    let session = shared
+        .store
+        .ensure_session(SessionKey::new(1, Some(52)), 100, &sample_defaults())
+        .unwrap();
+    shared
+        .store
+        .set_session_cwd(session.key, &workspace)
+        .unwrap();
+    shared
+        .store
+        .set_session_codex_thread(session.key, "archived-thread")
+        .unwrap();
+    let session = shared.store.get_session(session.key).unwrap().unwrap();
+
+    let rebound = resolve_session_codex_binding_from_history(&shared, session).unwrap();
+
+    assert_eq!(rebound.codex_thread_id.as_deref(), Some("archived-thread"));
 }

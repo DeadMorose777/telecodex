@@ -1,6 +1,6 @@
 use super::support::is_message_thread_not_found;
 use super::*;
-use crate::codex::CodexApprovalRequest;
+use crate::{codex::CodexApprovalRequest, codex_history::read_thread_runtime};
 use html_escape::encode_safe;
 use uuid::Uuid;
 
@@ -107,11 +107,6 @@ pub(super) fn history_keyboard(
         callback_data: Some(format!("his:{thread_id}:{previous}")),
         url: None,
     }];
-    row.push(InlineKeyboardButton {
-        text: format!("{}/{}", current + 1, total),
-        callback_data: Some(format!("his:{thread_id}:{current}")),
-        url: None,
-    });
     row.push(InlineKeyboardButton {
         text: "Next".to_string(),
         callback_data: Some(format!("his:{thread_id}:{next}")),
@@ -426,7 +421,27 @@ fn format_history_preview_plain_block(text: &str) -> String {
 }
 
 fn format_history_preview_html_block(text: &str) -> String {
-    render_markdown_to_html(text)
+    render_markdown_to_html(&normalize_history_quote_lines(text))
+}
+
+fn normalize_history_quote_lines(text: &str) -> String {
+    if text.lines().any(|line| line.trim_start().starts_with('│')) {
+        return text
+            .lines()
+            .map(normalize_history_quote_line)
+            .collect::<Vec<_>>()
+            .join("\n");
+    }
+    text.to_string()
+}
+
+fn normalize_history_quote_line(line: &str) -> String {
+    let trimmed = line.trim_start();
+    if let Some(rest) = trimmed.strip_prefix('│') {
+        rest.trim_start().to_string()
+    } else {
+        line.to_string()
+    }
 }
 
 fn sanitize_history_preview_line(line: &str) -> String {
@@ -449,6 +464,12 @@ fn merge_history_preview_entries(entries: &[CodexHistoryEntry]) -> Vec<CodexHist
         if text.is_empty() {
             continue;
         }
+        if merged
+            .last()
+            .is_some_and(|last| last.role == entry.role && last.text.trim() == text)
+        {
+            continue;
+        }
         if let Some(last) = merged.last_mut() {
             if last.role == entry.role {
                 if !last.text.is_empty() {
@@ -469,8 +490,8 @@ fn merge_history_preview_entries(entries: &[CodexHistoryEntry]) -> Vec<CodexHist
 }
 
 fn truncate_history_preview(text: &str) -> String {
-    const MAX_CHARS: usize = 1200;
-    const MAX_LINES: usize = 16;
+    const MAX_CHARS: usize = 650;
+    const MAX_LINES: usize = 10;
 
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines = normalized
@@ -507,7 +528,7 @@ pub(super) fn codex_sessions_keyboard(
 ) -> Option<InlineKeyboardMarkup> {
     let mut inline_keyboard = sessions
         .iter()
-        .take(12)
+        .take(50)
         .map(|summary| {
             let current = session.codex_thread_id.as_deref() == Some(summary.id.as_str());
             let text = if current {
@@ -547,7 +568,7 @@ pub(super) fn chat_sessions_keyboard(
     for session in sessions
         .iter()
         .filter(|session| session.key.thread_id > 0)
-        .take(24)
+        .take(50)
     {
         let label = session_title_label(session, chat);
         let current = current_session.key == session.key
@@ -763,15 +784,59 @@ pub(super) fn format_session_status(
     chat: &crate::telegram::Chat,
 ) -> String {
     let telegram_title = escape_markdown_label(&session_title_label(session, chat));
-    let codex_title = escape_markdown_label(&current_session_label(session, chat));
-    let state = if session.busy { "busy" } else { "idle" };
+    let codex_title = session
+        .codex_thread_id
+        .as_deref()
+        .map(|_| escape_markdown_label(&current_session_label(session, chat)))
+        .unwrap_or_else(|| {
+            escape_markdown_label(if session.force_fresh_thread {
+                "fresh"
+            } else {
+                "unbound"
+            })
+        });
     let codex_thread = session
         .codex_thread_id
         .as_deref()
         .map(short_codex_thread_id)
         .unwrap_or_else(|| "new".to_string());
-    let model = session.model.as_deref().unwrap_or("default");
-    let reasoning = session.reasoning_effort.as_deref().unwrap_or("default");
+    let runtime = session.codex_thread_id.as_deref().and_then(|thread_id| {
+        read_thread_runtime(&default_codex_home(), thread_id)
+            .ok()
+            .flatten()
+    });
+    let state = if session.busy {
+        "busy"
+    } else if let Some(activity_state) = runtime.as_ref().and_then(|value| value.activity_state) {
+        activity_state.status_label()
+    } else if session.codex_thread_id.is_some() {
+        "telecodex-idle; external-live-state-unknown"
+    } else {
+        "idle"
+    };
+    let model = runtime
+        .as_ref()
+        .and_then(|value| value.model.as_deref())
+        .or(session.model.as_deref())
+        .unwrap_or("default");
+    let reasoning = runtime
+        .as_ref()
+        .and_then(|value| value.reasoning_effort.as_deref())
+        .or(session.reasoning_effort.as_deref())
+        .unwrap_or("default");
+    let fast = if session.service_tier.as_deref() == Some("fast") {
+        "on"
+    } else {
+        "off"
+    };
+    let approval = runtime
+        .as_ref()
+        .and_then(|value| value.approval_policy.as_deref())
+        .unwrap_or(&session.approval_policy);
+    let sandbox = runtime
+        .as_ref()
+        .and_then(|value| value.sandbox_mode.as_deref())
+        .unwrap_or(&session.sandbox_mode);
     let prompt = if session
         .session_prompt
         .as_deref()
@@ -785,11 +850,11 @@ pub(super) fn format_session_status(
     };
 
     format!(
-        "**Current Telegram session:** {telegram_title}\n- codex session title: {codex_title}\n- state: `{state}`\n- cwd: `{}`\n- codex thread: `{}`\n- model: `{model}`\n- reasoning: `{reasoning}`\n- approval: `{}`\n- sandbox: `{}`\n- search: `{}`\n- prompt: `{prompt}`",
+        "**Current Telegram session:** {telegram_title}\n- codex session title: {codex_title}\n- state: `{state}`\n- cwd: `{}`\n- codex thread: `{}`\n- model: `{model}`\n- reasoning: `{reasoning}`\n- fast: `{fast}`\n- approval: `{}`\n- sandbox: `{}`\n- search: `{}`\n- prompt: `{prompt}`",
         session.cwd.display(),
         codex_thread,
-        session.approval_policy,
-        session.sandbox_mode,
+        approval,
+        sandbox,
         session.search_mode.as_codex_value(),
     )
 }
