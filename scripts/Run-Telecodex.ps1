@@ -1,6 +1,39 @@
 Set-StrictMode -Version Latest
 $ErrorActionPreference = "Stop"
 
+function Resolve-CodexLaunchDirectory {
+    $command = Get-Command codex -ErrorAction SilentlyContinue
+    if ($command -and $command.Source) {
+        return Split-Path -Parent $command.Source
+    }
+
+    $extensionRoots = @(
+        "C:\Users\admin\.vscode\extensions",
+        (Join-Path $env:USERPROFILE ".vscode\extensions")
+    ) | Select-Object -Unique
+
+    $candidates = foreach ($root in $extensionRoots) {
+        if (-not (Test-Path -LiteralPath $root)) {
+            continue
+        }
+        Get-ChildItem -LiteralPath $root -Directory -Filter "openai.chatgpt-*" -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTimeUtc -Descending |
+            ForEach-Object {
+                $codexPath = Join-Path $_.FullName "bin\windows-x86_64\codex.exe"
+                if (Test-Path -LiteralPath $codexPath) {
+                    Get-Item -LiteralPath $codexPath
+                }
+            }
+    }
+
+    $latest = $candidates | Sort-Object LastWriteTimeUtc -Descending | Select-Object -First 1
+    if ($latest) {
+        return $latest.DirectoryName
+    }
+
+    throw "Unable to resolve codex.exe from PATH or VS Code extension directories."
+}
+
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 $ExePath = Join-Path $RepoRoot "target\release\telecodex.exe"
 $EnvPath = Join-Path $RepoRoot ".env"
@@ -16,23 +49,30 @@ if (-not (Test-Path -LiteralPath $ExePath)) {
 if (-not (Test-Path -LiteralPath $ConfigPath)) {
     throw "telecodex config not found: $ConfigPath"
 }
-if (-not (Test-Path -LiteralPath $EnvPath)) {
-    throw ".env not found: $EnvPath"
-}
 
 New-Item -ItemType Directory -Force -Path $TmpPath | Out-Null
 
-Get-Content -LiteralPath $EnvPath | ForEach-Object {
-    if ($_ -match '^\s*$' -or $_ -match '^\s*#') {
-        return
+if (Test-Path -LiteralPath $EnvPath) {
+    Get-Content -LiteralPath $EnvPath | ForEach-Object {
+        if ($_ -match '^\s*$' -or $_ -match '^\s*#') {
+            return
+        }
+        $parts = $_ -split '=', 2
+        if ($parts.Count -eq 2) {
+            [System.Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), "Process")
+        }
     }
-    $parts = $_ -split '=', 2
-    if ($parts.Count -eq 2) {
-        [System.Environment]::SetEnvironmentVariable($parts[0].Trim(), $parts[1].Trim(), "Process")
+}
+
+if (-not [System.Environment]::GetEnvironmentVariable("TELEGRAM_BOT_TOKEN", "Process")) {
+    $userToken = [System.Environment]::GetEnvironmentVariable("TELEGRAM_BOT_TOKEN", "User")
+    if ($userToken) {
+        [System.Environment]::SetEnvironmentVariable("TELEGRAM_BOT_TOKEN", $userToken, "Process")
     }
 }
 
 $RustBin = "C:\Users\admin\.rustup\toolchains\1.85.0-x86_64-pc-windows-msvc\bin"
+$CodexBin = Resolve-CodexLaunchDirectory
 [System.Environment]::SetEnvironmentVariable("VCToolsInstallDir", $MsvcRoot, "Process")
 [System.Environment]::SetEnvironmentVariable("VCINSTALLDIR", (Join-Path $RepoRoot ".msvc-kit\VC\") , "Process")
 [System.Environment]::SetEnvironmentVariable("WindowsSdkDir", "$SdkRoot\", "Process")
@@ -48,7 +88,7 @@ $RustBin = "C:\Users\admin\.rustup\toolchains\1.85.0-x86_64-pc-windows-msvc\bin"
     "$MsvcRoot\lib\x64;$SdkRoot\Lib\$SdkVersion\ucrt\x64;$SdkRoot\Lib\$SdkVersion\um\x64",
     "Process"
 )
-$env:PATH = "$RustBin;$MsvcRoot\bin\Hostx64\x64;$SdkRoot\bin\$SdkVersion\x64;$env:PATH"
+$env:PATH = "$CodexBin;$RustBin;$MsvcRoot\bin\Hostx64\x64;$SdkRoot\bin\$SdkVersion\x64;$env:PATH"
 [System.Environment]::SetEnvironmentVariable("RUSTC", "$RustBin\rustc.exe", "Process")
 [System.Environment]::SetEnvironmentVariable("CARGO", "$RustBin\cargo.exe", "Process")
 [System.Environment]::SetEnvironmentVariable("RUSTDOC", "$RustBin\rustdoc.exe", "Process")
