@@ -22,6 +22,16 @@ fn sample_turn_workspace() -> TurnWorkspace {
     TurnWorkspace { root, out_dir }
 }
 
+fn sample_timestamp(value: &str) -> DateTime<Utc> {
+    DateTime::parse_from_rfc3339(value)
+        .unwrap()
+        .with_timezone(&Utc)
+}
+
+fn repeat_text(value: &str, count: usize) -> String {
+    std::iter::repeat(value).take(count).collect::<Vec<_>>().join("")
+}
+
 fn sample_defaults() -> SessionDefaults {
     SessionDefaults {
         cwd: sample_workspace(),
@@ -165,6 +175,156 @@ fn builds_clickable_chat_sessions_keyboard() {
         Some("ses:323".to_string())
     );
     assert_eq!(keyboard.inline_keyboard[0][0].url, None);
+}
+
+#[test]
+fn external_completion_notifications_do_not_backfill_on_first_scan() {
+    let entry = crate::codex_history::CodexHistoryEntry {
+        role: "assistant".to_string(),
+        text: "Done".to_string(),
+        timestamp: "2026-04-21T07:00:00Z".to_string(),
+    };
+    let fingerprint = super::forum::external_completion_fingerprint(&entry);
+
+    assert_eq!(
+        super::forum::decide_external_completion_notification(
+            None,
+            None,
+            Some(&fingerprint),
+            Some(sample_timestamp("2026-04-21T07:00:00Z"))
+        ),
+        super::forum::ExternalCompletionNotificationDecision::Remember(fingerprint)
+    );
+}
+
+#[test]
+fn external_completion_notifications_fire_after_pending_thread_completes() {
+    let entry = crate::codex_history::CodexHistoryEntry {
+        role: "assistant".to_string(),
+        text: "Finished successfully".to_string(),
+        timestamp: "2026-04-21T07:05:00Z".to_string(),
+    };
+    let fingerprint = super::forum::external_completion_fingerprint(&entry);
+
+    assert_eq!(
+        super::forum::decide_external_completion_notification(
+            Some("__pending__"),
+            Some(sample_timestamp("2026-04-21T07:00:00Z")),
+            Some(&fingerprint),
+            Some(sample_timestamp("2026-04-21T07:05:00Z"))
+        ),
+        super::forum::ExternalCompletionNotificationDecision::Notify(fingerprint)
+    );
+}
+
+#[test]
+fn external_completion_notifications_fire_for_new_completed_thread_after_init() {
+    let entry = crate::codex_history::CodexHistoryEntry {
+        role: "assistant".to_string(),
+        text: "Merged".to_string(),
+        timestamp: "2026-04-21T08:00:00Z".to_string(),
+    };
+    let fingerprint = super::forum::external_completion_fingerprint(&entry);
+
+    assert_eq!(
+        super::forum::decide_external_completion_notification(
+            None,
+            Some(sample_timestamp("2026-04-21T07:30:00Z")),
+            Some(&fingerprint),
+            Some(sample_timestamp("2026-04-21T08:00:00Z"))
+        ),
+        super::forum::ExternalCompletionNotificationDecision::Notify(fingerprint)
+    );
+}
+
+#[test]
+fn external_completion_notifications_do_not_backfill_old_completed_threads_after_init() {
+    let entry = crate::codex_history::CodexHistoryEntry {
+        role: "assistant".to_string(),
+        text: "Merged yesterday".to_string(),
+        timestamp: "2026-04-20T23:30:00Z".to_string(),
+    };
+    let fingerprint = super::forum::external_completion_fingerprint(&entry);
+
+    assert_eq!(
+        super::forum::decide_external_completion_notification(
+            None,
+            Some(sample_timestamp("2026-04-21T08:00:00Z")),
+            Some(&fingerprint),
+            Some(sample_timestamp("2026-04-20T23:30:00Z"))
+        ),
+        super::forum::ExternalCompletionNotificationDecision::Remember(fingerprint)
+    );
+}
+
+#[test]
+fn external_completion_notifications_ignore_same_fingerprint() {
+    let entry = crate::codex_history::CodexHistoryEntry {
+        role: "assistant".to_string(),
+        text: "Stable".to_string(),
+        timestamp: "2026-04-21T08:30:00Z".to_string(),
+    };
+    let fingerprint = super::forum::external_completion_fingerprint(&entry);
+
+    assert_eq!(
+        super::forum::decide_external_completion_notification(
+            Some(&fingerprint),
+            Some(sample_timestamp("2026-04-21T08:00:00Z")),
+            Some(&fingerprint),
+            Some(sample_timestamp("2026-04-21T08:30:00Z"))
+        ),
+        super::forum::ExternalCompletionNotificationDecision::Ignore
+    );
+}
+
+#[test]
+fn suppresses_notification_for_current_thread_when_reply_is_already_known() {
+    let entry = crate::codex_history::CodexHistoryEntry {
+        role: "assistant".to_string(),
+        text: "Ready.\n\nDone.".to_string(),
+        timestamp: "2026-04-21T08:40:00Z".to_string(),
+    };
+
+    assert!(super::forum::should_suppress_current_thread_notification(
+        Some("thread-1"),
+        "thread-1",
+        Some(&entry),
+        Some("Ready.\r\n\r\nDone.")
+    ));
+}
+
+#[test]
+fn does_not_suppress_notification_for_current_thread_when_reply_changed() {
+    let entry = crate::codex_history::CodexHistoryEntry {
+        role: "assistant".to_string(),
+        text: "Ready.\n\nChanged.".to_string(),
+        timestamp: "2026-04-21T08:41:00Z".to_string(),
+    };
+
+    assert!(!super::forum::should_suppress_current_thread_notification(
+        Some("thread-1"),
+        "thread-1",
+        Some(&entry),
+        Some("Ready.\r\n\r\nDone.")
+    ));
+}
+
+#[test]
+fn external_completion_body_chunks_preserve_full_text() {
+    let source = repeat_text("alpha beta gamma delta\n", 40);
+    let chunks = super::forum::external_completion_body_chunks(&source, 120);
+    let joined = chunks.concat();
+
+    assert!(chunks.len() > 1);
+    assert_eq!(joined, source);
+}
+
+#[test]
+fn external_completion_body_chunks_normalize_crlf() {
+    let source = "line 1\r\nline 2\rline 3";
+    let chunks = super::forum::external_completion_body_chunks(source, 1024);
+
+    assert_eq!(chunks, vec!["line 1\nline 2\nline 3".to_string()]);
 }
 
 #[test]

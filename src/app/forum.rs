@@ -1,6 +1,8 @@
+use std::hash::{Hash, Hasher};
+
 use super::presentation::{
-    ForumEnvironmentBindingKey, environment_topic_name, session_environment_binding_key,
-    session_matches_environment,
+    ForumEnvironmentBindingKey, environment_topic_name, escape_markdown_label,
+    session_environment_binding_key, session_matches_environment, short_codex_thread_id,
 };
 use super::support::{
     forum_sync_cooldown_active, forum_sync_cooldown_key, forum_sync_error_key,
@@ -8,6 +10,82 @@ use super::support::{
     prefer_primary_environment_session, telegram_retry_after,
 };
 use super::*;
+use crate::codex_history::CodexHistorySource;
+
+const EXTERNAL_NOTIFICATION_PENDING_MARKER: &str = "__pending__";
+const EXTERNAL_NOTIFICATION_THREAD_SCAN_LIMIT: usize = 40;
+const EXTERNAL_NOTIFICATION_HISTORY_LIMIT: usize = 8;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ExternalCompletionNotificationDecision {
+    Ignore,
+    Remember(String),
+    Notify(String),
+}
+
+pub(super) fn decide_external_completion_notification(
+    existing: Option<&str>,
+    initialization_cutoff: Option<DateTime<Utc>>,
+    current_fingerprint: Option<&str>,
+    current_completed_at: Option<DateTime<Utc>>,
+) -> ExternalCompletionNotificationDecision {
+    match (existing, current_fingerprint) {
+        (Some(existing), Some(current)) if existing == current => {
+            ExternalCompletionNotificationDecision::Ignore
+        }
+        (Some(_), Some(current)) => ExternalCompletionNotificationDecision::Notify(current.into()),
+        (Some(existing), None) if existing == EXTERNAL_NOTIFICATION_PENDING_MARKER => {
+            ExternalCompletionNotificationDecision::Ignore
+        }
+        (Some(_), None) => ExternalCompletionNotificationDecision::Remember(
+            EXTERNAL_NOTIFICATION_PENDING_MARKER.to_string(),
+        ),
+        (None, None) => ExternalCompletionNotificationDecision::Remember(
+            EXTERNAL_NOTIFICATION_PENDING_MARKER.to_string(),
+        ),
+        (None, Some(current)) => {
+            if initialization_cutoff
+                .zip(current_completed_at)
+                .is_some_and(|(cutoff, completed_at)| completed_at > cutoff)
+            {
+                ExternalCompletionNotificationDecision::Notify(current.into())
+            } else {
+                ExternalCompletionNotificationDecision::Remember(current.into())
+            }
+        }
+    }
+}
+
+pub(super) fn external_completion_fingerprint(entry: &CodexHistoryEntry) -> String {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    entry.text.hash(&mut hasher);
+    let text_hash = hasher.finish();
+    let timestamp = if entry.timestamp.trim().is_empty() {
+        "no-ts"
+    } else {
+        entry.timestamp.trim()
+    };
+    format!("{timestamp}:{text_hash:016x}")
+}
+
+fn parse_notification_timestamp(value: &str) -> Option<DateTime<Utc>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    DateTime::parse_from_rfc3339(trimmed)
+        .map(|value| value.with_timezone(&Utc))
+        .ok()
+}
+
+fn external_completion_time(
+    summary: &CodexThreadSummary,
+    entry: Option<&CodexHistoryEntry>,
+) -> Option<DateTime<Utc>> {
+    entry
+        .and_then(|entry| parse_notification_timestamp(&entry.timestamp))
+        .or_else(|| parse_notification_timestamp(&summary.updated_at))
+}
 
 pub(super) fn environment_sync_thread_binding<'a>(
     session: &crate::models::SessionRecord,
@@ -160,6 +238,7 @@ impl App {
 
     pub(super) async fn poll_background_maintenance(&self) -> Result<()> {
         self.sync_primary_forum_topics().await?;
+        self.poll_external_codex_notifications().await?;
         self.cleanup_stale_forum_topics().await?;
         Ok(())
     }
@@ -606,5 +685,245 @@ impl App {
             )?;
         }
         Ok(())
+    }
+
+    pub(super) async fn poll_external_codex_notifications(&self) -> Result<()> {
+        let Some(chat_id) = self.shared.config.telegram.primary_forum_chat_id else {
+            return Ok(());
+        };
+
+        let environments = list_environments_for_sources(
+            &default_codex_home(),
+            200,
+            self.shared.config.codex.import_desktop_history,
+            self.shared.config.codex.import_cli_history,
+            &self.shared.config.codex.seed_workspaces,
+        )?;
+        if environments.is_empty() {
+            return Ok(());
+        }
+
+        let chat = crate::telegram::Chat {
+            id: chat_id,
+            kind: "supergroup".to_string(),
+            is_forum: Some(true),
+            username: None,
+            title: None,
+        };
+        let sessions = self
+            .prune_missing_forum_sessions(&chat, self.shared.store.list_chat_sessions(chat_id)?)
+            .await?;
+        let sessions = self
+            .dedupe_forum_environment_sessions(chat_id, sessions)
+            .await?;
+
+        for environment in &environments {
+            let Some(session) = sessions
+                .iter()
+                .find(|session| session_matches_environment(session, environment))
+            else {
+                continue;
+            };
+            self.poll_environment_session_external_notifications(session)
+                .await?;
+        }
+
+        Ok(())
+    }
+
+    async fn poll_environment_session_external_notifications(
+        &self,
+        session: &crate::models::SessionRecord,
+    ) -> Result<()> {
+        if session.key.thread_id <= 0 {
+            return Ok(());
+        }
+
+        let poll_started_at = Utc::now();
+        let poll_started_at_value = poll_started_at.to_rfc3339();
+        let initialized_key = external_notification_init_key(session.key);
+        let known_assistant_text = self.shared.store.last_assistant_text(session.key)?;
+        let initialized_value = self.shared.store.bot_state_value(&initialized_key)?;
+        let initialization_cutoff = match initialized_value.as_deref() {
+            None => None,
+            Some("1") => Some(poll_started_at),
+            Some(value) => parse_notification_timestamp(value).or(Some(poll_started_at)),
+        };
+        let should_store_initialized_at = !matches!(
+            initialized_value.as_deref(),
+            Some(value) if parse_notification_timestamp(value).is_some()
+        );
+
+        let threads = list_threads_for_cwd(
+            &default_codex_home(),
+            &session.cwd,
+            EXTERNAL_NOTIFICATION_THREAD_SCAN_LIMIT,
+        )?;
+
+        for summary in threads {
+            let history = read_thread_history(
+                &default_codex_home(),
+                &summary.id,
+                EXTERNAL_NOTIFICATION_HISTORY_LIMIT,
+            )?;
+            let last_assistant = history.iter().rev().find(|entry| entry.role == "assistant");
+            let should_suppress_current_thread = should_suppress_current_thread_notification(
+                session.codex_thread_id.as_deref(),
+                summary.id.as_str(),
+                last_assistant,
+                known_assistant_text.as_deref(),
+            );
+            let fingerprint = last_assistant.map(external_completion_fingerprint);
+            let completed_at = external_completion_time(&summary, last_assistant);
+            let state_key = external_notification_state_key(session.key, &summary.id);
+            let existing = self.shared.store.bot_state_value(&state_key)?;
+
+            if should_suppress_current_thread {
+                if let Some(fingerprint) = fingerprint.as_deref() {
+                    self.shared.store.save_bot_state(&state_key, fingerprint)?;
+                }
+                continue;
+            }
+
+            match decide_external_completion_notification(
+                existing.as_deref(),
+                initialization_cutoff.clone(),
+                fingerprint.as_deref(),
+                completed_at,
+            ) {
+                ExternalCompletionNotificationDecision::Ignore => {}
+                ExternalCompletionNotificationDecision::Remember(marker) => {
+                    self.shared.store.save_bot_state(&state_key, &marker)?;
+                }
+                ExternalCompletionNotificationDecision::Notify(marker) => {
+                    if let Some(entry) = last_assistant {
+                        self.send_external_completion_notification(session, &summary, entry)
+                            .await?;
+                        self.shared.store.audit(
+                            None,
+                            "external_completion_notified",
+                            serde_json::json!({
+                                "chat_id": session.key.chat_id,
+                                "thread_id": session.key.thread_id,
+                                "cwd": session.cwd,
+                                "codex_thread_id": summary.id,
+                                "summary_title": summary.title,
+                                "timestamp": entry.timestamp,
+                                "source": format!("{:?}", summary.source),
+                            }),
+                        )?;
+                    }
+                    self.shared.store.save_bot_state(&state_key, &marker)?;
+                }
+            }
+        }
+
+        if should_store_initialized_at {
+            self.shared
+                .store
+                .save_bot_state(&initialized_key, &poll_started_at_value)?;
+        }
+
+        Ok(())
+    }
+
+    async fn send_external_completion_notification(
+        &self,
+        session: &crate::models::SessionRecord,
+        summary: &CodexThreadSummary,
+        entry: &CodexHistoryEntry,
+    ) -> Result<()> {
+        let title = escape_markdown_label(summary.title.trim());
+        let timestamp = if entry.timestamp.trim().is_empty() {
+            "unknown"
+        } else {
+            entry.timestamp.trim()
+        };
+        let source = external_notification_source_label(summary.source);
+        let body_chunks =
+            external_completion_body_chunks(&entry.text, self.shared.config.max_text_chunk);
+        let message = format!(
+            "**Codex finished in another session**\n- codex session title: {title}\n- codex thread: `{}`\n- source: `{source}`\n- time: `{}`\n- reply parts: `{}`",
+            short_codex_thread_id(&summary.id),
+            escape_markdown_label(timestamp),
+            body_chunks.len(),
+        );
+        self.send_status(session.key.chat_id, Some(session.key.thread_id), &message)
+            .await?;
+
+        for (idx, chunk) in body_chunks.iter().enumerate() {
+            let html = format!(
+                "<b>Reply {}/{}</b>\n<pre><code>{}</code></pre>",
+                idx + 1,
+                body_chunks.len(),
+                html_escape::encode_safe(chunk),
+            );
+            let fallback = format!("Reply {}/{}\n\n{}", idx + 1, body_chunks.len(), chunk);
+            self.send_html_status(
+                session.key.chat_id,
+                Some(session.key.thread_id),
+                &html,
+                Some(&fallback),
+            )
+            .await?;
+        }
+
+        Ok(())
+    }
+}
+
+fn external_notification_init_key(session_key: SessionKey) -> String {
+    format!(
+        "external_completion_init:{}:{}",
+        session_key.chat_id, session_key.thread_id
+    )
+}
+
+fn external_notification_state_key(session_key: SessionKey, codex_thread_id: &str) -> String {
+    format!(
+        "external_completion:{}:{}:{}",
+        session_key.chat_id, session_key.thread_id, codex_thread_id
+    )
+}
+
+fn external_notification_source_label(source: CodexHistorySource) -> &'static str {
+    match source {
+        CodexHistorySource::Desktop => "desktop",
+        CodexHistorySource::Cli => "cli",
+        CodexHistorySource::Unknown => "unknown",
+    }
+}
+
+pub(super) fn external_completion_body_chunks(text: &str, max_chars: usize) -> Vec<String> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let max_chars = max_chars.max(1);
+    split_text(&normalized, max_chars)
+}
+
+fn normalize_notification_text(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(super) fn should_suppress_current_thread_notification(
+    current_thread_id: Option<&str>,
+    candidate_thread_id: &str,
+    entry: Option<&CodexHistoryEntry>,
+    known_assistant_text: Option<&str>,
+) -> bool {
+    match (current_thread_id, entry, known_assistant_text) {
+        (Some(current_thread_id), Some(entry), Some(known_text))
+            if current_thread_id == candidate_thread_id
+                && normalize_notification_text(known_text)
+                    == normalize_notification_text(&entry.text) =>
+        {
+            true
+        }
+        _ => false,
     }
 }
