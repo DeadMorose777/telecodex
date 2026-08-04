@@ -1359,22 +1359,30 @@ impl App {
     }
 
     async fn handle_lane_check_command(&self, message: &Message) -> Result<()> {
+        let Some(command_path) = std::env::var_os("TELECODEX_LANECHECK_COMMAND") else {
+            self.send_plain_status(
+                message.chat.id,
+                message.message_thread_id,
+                "Lane check is not configured on this Telecodex host.",
+            )
+            .await?;
+            return Ok(());
+        };
         let chat_id = message.chat.id.to_string();
         let thread_id = message.message_thread_id.unwrap_or(0).to_string();
-        let output =
-            tokio::process::Command::new("/home/hermes/mobius-workspace/bin/lanecheck-visible")
-                .args([
-                    "--agent",
-                    "o",
-                    "--chat-id",
-                    &chat_id,
-                    "--thread-id",
-                    &thread_id,
-                    "current",
-                ])
-                .output()
-                .await
-                .context("failed to run lanecheck-visible")?;
+        let output = tokio::process::Command::new(command_path)
+            .args([
+                "--agent",
+                "o",
+                "--chat-id",
+                &chat_id,
+                "--thread-id",
+                &thread_id,
+                "current",
+            ])
+            .output()
+            .await
+            .context("failed to run configured lane check command")?;
 
         let stdout = String::from_utf8_lossy(&output.stdout)
             .trim_end()

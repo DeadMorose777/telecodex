@@ -30,7 +30,10 @@ fn sample_timestamp(value: &str) -> DateTime<Utc> {
 }
 
 fn repeat_text(value: &str, count: usize) -> String {
-    std::iter::repeat(value).take(count).collect::<Vec<_>>().join("")
+    std::iter::repeat(value)
+        .take(count)
+        .collect::<Vec<_>>()
+        .join("")
 }
 
 fn sample_defaults() -> SessionDefaults {
@@ -1585,14 +1588,15 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
     std::fs::create_dir_all(codex_home.path().join("sessions")).unwrap();
     std::fs::create_dir_all(codex_home.path().join("archived_sessions")).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
+    let workspace_json = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
     std::fs::write(
         codex_home
             .path()
             .join("archived_sessions")
             .join("rollout-archive.jsonl"),
         format!(
-            "{{\"timestamp\":\"2026-03-13T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"archived-thread\",\"timestamp\":\"2026-03-13T08:00:00Z\",\"cwd\":\"{}\",\"source\":\"exec\"}}}}\n",
-            workspace.display()
+            "{{\"timestamp\":\"2026-03-13T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"archived-thread\",\"timestamp\":\"2026-03-13T08:00:00Z\",\"cwd\":{},\"source\":\"exec\"}}}}\n",
+            workspace_json
         ),
     )
     .unwrap();
@@ -1602,8 +1606,8 @@ fn rebinds_stale_session_to_latest_active_thread_for_same_cwd() {
             .join("sessions")
             .join("rollout-active.jsonl"),
         format!(
-            "{{\"timestamp\":\"2026-03-13T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"active-thread\",\"timestamp\":\"2026-03-13T09:00:00Z\",\"cwd\":\"{}\",\"source\":\"exec\"}}}}\n",
-            workspace.display()
+            "{{\"timestamp\":\"2026-03-13T09:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"active-thread\",\"timestamp\":\"2026-03-13T09:00:00Z\",\"cwd\":{},\"source\":\"exec\"}}}}\n",
+            workspace_json
         ),
     )
     .unwrap();
@@ -1658,14 +1662,15 @@ fn keeps_truly_archived_session_unbound_when_no_active_replacement_exists() {
     let workspace = codex_home.path().join("workspace");
     std::fs::create_dir_all(codex_home.path().join("archived_sessions")).unwrap();
     std::fs::create_dir_all(&workspace).unwrap();
+    let workspace_json = serde_json::to_string(&workspace.to_string_lossy()).unwrap();
     std::fs::write(
         codex_home
             .path()
             .join("archived_sessions")
             .join("rollout-archive.jsonl"),
         format!(
-            "{{\"timestamp\":\"2026-03-13T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"archived-thread\",\"timestamp\":\"2026-03-13T08:00:00Z\",\"cwd\":\"{}\",\"source\":\"exec\"}}}}\n",
-            workspace.display()
+            "{{\"timestamp\":\"2026-03-13T08:00:00Z\",\"type\":\"session_meta\",\"payload\":{{\"id\":\"archived-thread\",\"timestamp\":\"2026-03-13T08:00:00Z\",\"cwd\":{},\"source\":\"exec\"}}}}\n",
+            workspace_json
         ),
     )
     .unwrap();

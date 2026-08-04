@@ -1022,6 +1022,9 @@ async fn enrich_runtime_request_with_context_pressure(
     session: &crate::models::SessionRecord,
     request: TurnRequest,
 ) -> TurnRequest {
+    if std::env::var("TELECODEX_CONTEXT_PRESSURE_ENABLED").as_deref() != Ok("1") {
+        return request;
+    }
     let Some(note) = context_pressure_note_for_session(session).await else {
         return request;
     };
@@ -1438,8 +1441,6 @@ mod tests {
         assert!(banner.contains("/fast off"));
     }
 
-
-
     #[test]
     fn context_pressure_note_enters_turn_prompt_input() {
         let request = TurnRequest {
@@ -1457,11 +1458,15 @@ mod tests {
             "[CONTEXT PRESSURE] 200K reached; preserve state.",
         );
 
-        assert!(enriched
-            .prompt
-            .starts_with("[CONTEXT PRESSURE] 200K reached; preserve state."));
-        assert!(enriched.prompt.contains("User message:
-Hi. What should we do next?"));
+        assert!(
+            enriched
+                .prompt
+                .starts_with("[CONTEXT PRESSURE] 200K reached; preserve state.")
+        );
+        assert!(enriched.prompt.contains(
+            "User message:
+Hi. What should we do next?"
+        ));
         assert_eq!(
             enriched.runtime_instructions.as_deref(),
             Some("existing runtime instruction")

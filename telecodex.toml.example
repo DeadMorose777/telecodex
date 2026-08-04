@@ -18,7 +18,7 @@ stale_topic_action = "close"
 [codex]
 binary = "codex"
 default_cwd = "/absolute/path/to/telecodex"
-default_model = "gpt-5.4"
+# Omit default_model to follow the Codex CLI default, or set a model listed by /model.
 default_reasoning_effort = "medium"
 default_sandbox = "workspace-write"
 default_approval = "never"

@@ -10,6 +10,22 @@ $StderrPath = Join-Path $LogDir "telecodex.stderr.log"
 $Runner = Join-Path $PSScriptRoot "Run-Telecodex.ps1"
 $StartupAttempts = 3
 
+function ConvertTo-ProcessId([string]$Value) {
+    $parsed = 0
+    if ([int]::TryParse($Value, [ref]$parsed) -and $parsed -gt 0) {
+        return $parsed
+    }
+    return $null
+}
+
+function Get-TelecodexRunnerById([int]$ProcessId) {
+    $candidate = Get-CimInstance Win32_Process -Filter "ProcessId = $ProcessId" -ErrorAction SilentlyContinue
+    if ($candidate -and $candidate.Name -ieq "powershell.exe" -and $candidate.CommandLine -like "*$RepoRoot*Run-Telecodex.ps1*") {
+        return $candidate
+    }
+    return $null
+}
+
 function Get-StartupLogTail {
     $lines = @()
     if (Test-Path -LiteralPath $StderrPath) {
@@ -37,8 +53,9 @@ if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot "target\release\telecodex.
 
 if (Test-Path -LiteralPath $PidPath) {
     $ExistingPid = (Get-Content -LiteralPath $PidPath -Raw).Trim()
-    if ($ExistingPid) {
-        $Existing = Get-Process -Id ([int]$ExistingPid) -ErrorAction SilentlyContinue
+    $ExistingProcessId = ConvertTo-ProcessId $ExistingPid
+    if ($ExistingProcessId) {
+        $Existing = Get-TelecodexRunnerById $ExistingProcessId
         if ($Existing) {
             Write-Output "Telecodex already running with PID $ExistingPid"
             exit 0
@@ -65,7 +82,7 @@ if ($StaleTargets.Count -gt 0) {
 for ($Attempt = 1; $Attempt -le $StartupAttempts; $Attempt++) {
     Remove-Item -LiteralPath $StdoutPath, $StderrPath -Force -ErrorAction SilentlyContinue
     $Process = Start-Process -FilePath "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" `
-        -ArgumentList @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $Runner) `
+        -ArgumentList @("-NoProfile", "-ExecutionPolicy", "RemoteSigned", "-File", $Runner) `
         -WorkingDirectory $RepoRoot `
         -RedirectStandardOutput $StdoutPath `
         -RedirectStandardError $StderrPath `

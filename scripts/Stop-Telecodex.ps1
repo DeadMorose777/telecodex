@@ -6,6 +6,14 @@ $PidPath = Join-Path $RepoRoot "run\telecodex.pid"
 $CurrentPid = $PID
 $TrackedProcess = $null
 
+function ConvertTo-ProcessId([string]$Value) {
+    $parsed = 0
+    if ([int]::TryParse($Value, [ref]$parsed) -and $parsed -gt 0) {
+        return $parsed
+    }
+    return $null
+}
+
 $Targets = @(Get-CimInstance Win32_Process | Where-Object {
     $_.CommandLine -and $_.ProcessId -ne $CurrentPid -and (
         ($_.Name -ieq "telecodex.exe" -and $_.CommandLine -like "*$RepoRoot*target\\release\\telecodex.exe*") -or
@@ -15,10 +23,14 @@ $Targets = @(Get-CimInstance Win32_Process | Where-Object {
 
 if (Test-Path -LiteralPath $PidPath) {
     $PidValue = (Get-Content -LiteralPath $PidPath -Raw).Trim()
-    if ($PidValue) {
-        $TrackedProcess = Get-Process -Id ([int]$PidValue) -ErrorAction SilentlyContinue
-        if ($TrackedProcess) {
-            Stop-Process -Id $TrackedProcess.Id -Force -ErrorAction SilentlyContinue
+    $TrackedPid = ConvertTo-ProcessId $PidValue
+    if ($TrackedPid) {
+        $TrackedCimProcess = Get-CimInstance Win32_Process -Filter "ProcessId = $TrackedPid" -ErrorAction SilentlyContinue
+        if ($TrackedCimProcess -and $TrackedCimProcess.Name -ieq "powershell.exe" -and $TrackedCimProcess.CommandLine -like "*$RepoRoot*Run-Telecodex.ps1*") {
+            $TrackedProcess = Get-Process -Id $TrackedPid -ErrorAction SilentlyContinue
+            if ($TrackedProcess) {
+                Stop-Process -Id $TrackedProcess.Id -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 }

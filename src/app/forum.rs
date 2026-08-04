@@ -787,7 +787,7 @@ impl App {
 
             match decide_external_completion_notification(
                 existing.as_deref(),
-                initialization_cutoff.clone(),
+                initialization_cutoff,
                 fingerprint.as_deref(),
                 completed_at,
             ) {
@@ -916,14 +916,11 @@ pub(super) fn should_suppress_current_thread_notification(
     entry: Option<&CodexHistoryEntry>,
     known_assistant_text: Option<&str>,
 ) -> bool {
-    match (current_thread_id, entry, known_assistant_text) {
+    matches!(
+        (current_thread_id, entry, known_assistant_text),
         (Some(current_thread_id), Some(entry), Some(known_text))
             if current_thread_id == candidate_thread_id
                 && normalize_notification_text(known_text)
-                    == normalize_notification_text(&entry.text) =>
-        {
-            true
-        }
-        _ => false,
-    }
+                    == normalize_notification_text(&entry.text)
+    )
 }

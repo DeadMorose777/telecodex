@@ -9,6 +9,14 @@ $RunnerProcess = @(Get-CimInstance Win32_Process | Where-Object {
     $_.CommandLine -and $_.Name -ieq "powershell.exe" -and $_.CommandLine -like "*$RepoRoot*Run-Telecodex.ps1*"
 } | Select-Object -First 1)
 
+function ConvertTo-ProcessId([string]$Value) {
+    $parsed = 0
+    if ([int]::TryParse($Value, [ref]$parsed) -and $parsed -gt 0) {
+        return $parsed
+    }
+    return $null
+}
+
 if (-not (Test-Path -LiteralPath $PidPath)) {
     if (-not $RunnerProcess) {
         Write-Output "Status: stopped"
@@ -19,7 +27,13 @@ if (-not (Test-Path -LiteralPath $PidPath)) {
 $PidValue = if (Test-Path -LiteralPath $PidPath) { (Get-Content -LiteralPath $PidPath -Raw).Trim() } else { "" }
 $Process = $null
 if ($PidValue) {
-    $Process = Get-Process -Id ([int]$PidValue) -ErrorAction SilentlyContinue
+    $ParsedPid = ConvertTo-ProcessId $PidValue
+    if ($ParsedPid) {
+        $TrackedRunner = Get-CimInstance Win32_Process -Filter "ProcessId = $ParsedPid" -ErrorAction SilentlyContinue
+        if ($TrackedRunner -and $TrackedRunner.Name -ieq "powershell.exe" -and $TrackedRunner.CommandLine -like "*$RepoRoot*Run-Telecodex.ps1*") {
+            $Process = Get-Process -Id $ParsedPid -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 if (-not $Process) {
@@ -29,6 +43,10 @@ if (-not $Process) {
 }
 
 if (-not $Process) {
+    if (-not $PidValue -and -not $RunnerProcess) {
+        Write-Output "Status: stopped"
+        exit 0
+    }
     Write-Output "Status: stale pid file"
     exit 0
 }
